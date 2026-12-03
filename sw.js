@@ -1,5 +1,5 @@
-// Расшифровка сайта DRP на лету. Версия выкладки 20261202085152
-const BASE = "/drp-drift/", V = "20261202085152";
+// Расшифровка сайта DRP на лету. Версия выкладки 20261203160533
+const BASE = "/drp-drift/", V = "20261203160533";
 const PASS = /^(sw\.js|x\/|robots\.txt|404\.html|\.nojekyll)$|^x\//;
 let K = null, M = null;
 self.addEventListener('install', () => self.skipWaiting());
