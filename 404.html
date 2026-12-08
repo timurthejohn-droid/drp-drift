@@ -38,6 +38,7 @@ button:disabled{opacity:.55}
 const BASE = "/drp-drift/", SALT = "ox0VDiRahrNatCOqCcsZCw==", ITER = 250000;
 const b64d = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const $ = (id) => document.getElementById(id), err = $('err'), btn = $('btn');
+const fail = (t) => { err.textContent = t; btn.disabled = false; };
 function db(mode, fn) {
   return new Promise((ok, no) => {
     const r = indexedDB.open('drp-gate', 1);
@@ -46,40 +47,61 @@ function db(mode, fn) {
     r.onsuccess = () => { const tx = r.result.transaction('kv', mode), q = fn(tx.objectStore('kv')); tx.oncomplete = () => ok(q && q.result); tx.onerror = () => no(tx.error); };
   });
 }
-async function derive(pw) {
-  const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64d(SALT), iterations: ITER, hash: 'SHA-256' }, km, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+// ключ храним байтами (их сохраняет любой браузер); старые записи с CryptoKey тоже понимаем
+async function bits(pw) {
+  const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64d(SALT), iterations: ITER, hash: 'SHA-256' }, km, 256);
 }
+const toKey = (rec) => rec.raw ? crypto.subtle.importKey('raw', rec.raw, 'AES-GCM', false, ['decrypt']) : Promise.resolve(rec.key);
 async function check(key) {
   const r = await fetch(BASE + 'x/m.bin?t=' + Date.now(), { cache: 'no-store' });
+  if (!r.ok) throw new Error('net ' + r.status);
   const u = new Uint8Array(await r.arrayBuffer());
   await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, key, u.slice(12));
 }
-async function enter(key) {
-  await db('readwrite', (s) => s.put({ key, exp: Date.now() + 30 * 864e5 }, 'k'));
+async function reset() {
+  try { await db('readwrite', (s) => s.delete('k')); } catch (e) {}
+  try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
+}
+async function enter(rec) {
+  await db('readwrite', (s) => s.put({ raw: rec.raw, key: rec.raw ? undefined : rec.key, exp: Date.now() + 30 * 864e5 }, 'k'));
   await navigator.serviceWorker.register(BASE + 'sw.js', { scope: BASE });
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller) await new Promise((r) => { navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }); setTimeout(r, 4000); });
-  // защита от зацикливания: не больше двух автоперезагрузок за 20 секунд
+  // защита от зацикливания: не больше двух автоперезагрузок за 20 секунд, потом сброс и вход заново
   const n = +(sessionStorage.getItem('drp_gate_n') || 0), t = +(sessionStorage.getItem('drp_gate_t') || 0);
-  if (Date.now() - t < 20000 && n >= 2) { err.textContent = 'Не удалось открыть сайт. Обновите страницу'; btn.disabled = false; return; }
+  if (Date.now() - t < 20000 && n >= 2) { sessionStorage.removeItem('drp_gate_n'); await reset(); fail('Не удалось открыть сайт. Введите пароль еще раз'); return; }
   sessionStorage.setItem('drp_gate_n', Date.now() - t < 20000 ? n + 1 : 1); sessionStorage.setItem('drp_gate_t', Date.now());
   location.reload();
 }
 $('f').addEventListener('submit', async (e) => {
   e.preventDefault(); btn.disabled = true; err.textContent = 'Открываю…';
-  try { const key = await derive($('pw').value); await check(key); await enter(key); }
-  catch (ex) { err.textContent = 'Неверный пароль'; btn.disabled = false; }
+  // пароль из мессенджера часто приходит с пробелом или переносом строки
+  const pw = $('pw').value.replace(/\s+/g, '');
+  if (!pw) return fail('Введите пароль');
+  let rec = null;
+  try {
+    for (const v of new Set([pw, pw.toLowerCase()])) {
+      const raw = await bits(v);
+      try { await check(await toKey({ raw })); rec = { raw }; break; }
+      catch (ex) { if (!ex || ex.name !== 'OperationError') throw ex; }
+    }
+  } catch (ex) { return fail('Нет связи с сайтом. Проверьте интернет и попробуйте еще раз'); }
+  if (!rec) return fail('Неверный пароль');
+  try { await enter(rec); }
+  catch (ex) { fail('Браузер не дал сохранить вход: частный режим или запрет данных сайтов. Откройте ссылку в обычном окне Chrome или Safari'); }
 });
 (async () => {
   if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle || !window.indexedDB) {
-    err.textContent = 'Этот браузер не открывает защищенные страницы. Откройте ссылку в обычном окне Chrome или Safari'; btn.disabled = true; return;
+    fail('Встроенный браузер не открывает защищенные страницы. Откройте ссылку в Safari или Chrome: меню ⋯ → «Открыть в браузере»'); btn.disabled = true; return;
   }
-  try {
-    const v = await db('readonly', (s) => s.get('k'));
-    if (v && v.exp > Date.now()) { await check(v.key); await enter(v.key); return; }
-    if (v) await db('readwrite', (s) => s.delete('k'));
-  } catch (ex) { try { await db('readwrite', (s) => s.delete('k')); } catch (e2) {} }
+  let v = null;
+  try { v = await db('readonly', (s) => s.get('k')); } catch (ex) { return; }
+  if (!v) return;
+  if (v.exp < Date.now() || (!v.raw && !v.key)) { try { await db('readwrite', (s) => s.delete('k')); } catch (e) {} return; }
+  try { await check(await toKey(v)); }
+  catch (ex) { if (ex && ex.name === 'OperationError') { try { await db('readwrite', (s) => s.delete('k')); } catch (e) {} } return; }
+  try { await enter(v); } catch (ex) {}
 })();
 </script>
 </body></html>

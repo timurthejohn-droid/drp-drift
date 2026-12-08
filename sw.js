@@ -1,5 +1,5 @@
-// Расшифровка сайта DRP на лету. Версия выкладки 20261203160533
-const BASE = "/drp-drift/", V = "20261203160533";
+// Расшифровка сайта DRP на лету. Версия выкладки 20261208132930
+const BASE = "/drp-drift/", V = "20261208132930";
 const PASS = /^(sw\.js|x\/|robots\.txt|404\.html|\.nojekyll)$|^x\//;
 let K = null, M = null;
 self.addEventListener('install', () => self.skipWaiting());
@@ -16,7 +16,8 @@ async function key() {
   if (K) return K;
   const v = await db('readonly', (s) => s.get('k'));
   if (!v || v.exp < Date.now()) return null;
-  return (K = v.key);
+  K = v.raw ? await crypto.subtle.importKey('raw', v.raw, 'AES-GCM', false, ['decrypt']) : v.key;
+  return K || null;
 }
 const dec = (k, buf) => { const u = new Uint8Array(buf); return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, k, u.slice(12)); };
 async function manifest(k, fresh) {
